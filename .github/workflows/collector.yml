@@ -70,6 +70,10 @@ jobs:
             if python collector/collector.py; then
               exit 0
             fi
+            if jq -e '.channels[]? | select(.error_code == "RECONCILE_BLOCKED")' collector-summary.json >/dev/null 2>&1; then
+              echo "::error title=Reconciliation blocked::A safety guard blocked deletion; stopping retries for operator review."
+              exit 1
+            fi
             if [ "${attempt}" -lt 3 ]; then
               echo "::warning title=Collector retry::Whole collector run failed; retrying in 15 seconds"
               sleep 15

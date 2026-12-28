@@ -31,6 +31,18 @@ def load_normalize_search_text():
     return namespace["normalize_search_text"]
 
 
+def load_reconcile_block_classifier():
+    tree = ast.parse(COLLECTOR.read_text(encoding="utf-8"))
+    definitions = [
+        node for node in tree.body
+        if (isinstance(node, ast.ClassDef) and node.name == "ReconcileBlockedError")
+        or (isinstance(node, ast.FunctionDef) and node.name == "is_reconcile_blocked_error")
+    ]
+    namespace = {}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(COLLECTOR), "exec"), namespace)
+    return namespace["ReconcileBlockedError"], namespace["is_reconcile_blocked_error"]
+
+
 class CollectorDedupeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -84,6 +96,16 @@ class CollectorDedupeTests(unittest.TestCase):
         self.assertIn("FloodWaitError", source)
         self.assertIn("MAX_FLOOD_WAIT_SECONDS", source)
         self.assertIn('channel["last_message_id"]', source)
+
+    def test_reconcile_safety_block_is_classified_separately_from_transient_errors(self):
+        error_type, is_blocked = load_reconcile_block_classifier()
+        self.assertTrue(is_blocked(error_type("safety threshold exceeded")))
+        self.assertFalse(is_blocked(RuntimeError("temporary network error")))
+
+    def test_workflow_does_not_retry_when_reconcile_safety_guard_blocks(self):
+        workflow = (ROOT / ".github" / "workflows" / "collector.yml").read_text(encoding="utf-8")
+        self.assertIn('select(.error_code == "RECONCILE_BLOCKED")', workflow)
+        self.assertIn("stopping retries for operator review", workflow)
 
 
 if __name__ == "__main__":
