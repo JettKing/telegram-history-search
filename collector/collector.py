@@ -35,6 +35,14 @@ if COLLECT_MODE not in {"incremental", "recent_reconcile", "full_reconcile"}:
     raise RuntimeError(f"unsupported COLLECT_MODE: {COLLECT_MODE}")
 
 
+class ReconcileBlockedError(RuntimeError):
+    """The Worker refused destructive reconciliation for a safety reason."""
+
+
+def is_reconcile_blocked_error(exc):
+    return isinstance(exc, ReconcileBlockedError)
+
+
 def auth():
     return {"Authorization": f"Bearer {TOKEN}"}
 
@@ -148,6 +156,7 @@ async def collect_channel_with_retry(client, http, channel):
     started = time.monotonic()
     errors = []
     flood_waits = 0
+    error_code = "COLLECTOR_ERROR"
     attempt = 1
     max_attempts = MAX_CHANNEL_RETRIES + 1
     while attempt <= max_attempts:
@@ -170,6 +179,10 @@ async def collect_channel_with_retry(client, http, channel):
             continue
         except Exception as exc:
             errors.append(str(exc)[:500])
+            if is_reconcile_blocked_error(exc):
+                error_code = "RECONCILE_BLOCKED"
+                print(f"::warning title=Reconciliation blocked::{label} was stopped by the Worker safety guard; not retrying")
+                break
             if attempt < max_attempts:
                 delay = RETRY_DELAY_SECONDS * attempt
                 print(f"::warning title=Channel retry::{label} failed on attempt {attempt}; retrying in {delay}s: {errors[-1]}")
@@ -177,7 +190,7 @@ async def collect_channel_with_retry(client, http, channel):
             attempt += 1
     duration = round(time.monotonic() - started, 2)
     print(f"::warning title=Channel failed::{label} failed after {len(errors)} attempts")
-    return {"channel": label, "status": "failed", "attempts": len(errors), "duration_seconds": duration, "imported": 0, "scanned": 0, "deleted": 0, "error": errors[-1] if errors else "unknown error"}
+    return {"channel": label, "status": "failed", "attempts": len(errors), "duration_seconds": duration, "imported": 0, "scanned": 0, "deleted": 0, "error_code": error_code, "error": errors[-1] if errors else "unknown error"}
 
 
 async def collect_channel(client, http, channel):
@@ -241,13 +254,13 @@ async def collect_channel(client, http, channel):
             data = finish.json()
             deleted = int(data.get("deleted", 0))
             if not data.get("completed", False):
-                raise RuntimeError(data.get("message", "reconcile did not complete safely"))
+                raise ReconcileBlockedError(data.get("message", "reconcile did not complete safely"))
         if run_id:
             await http.post(f"{API_BASE_URL}/api/collector/run/finish", json={"run_id": run_id, "status": "success", "imported": imported}, headers=auth())
         print(f"[DONE] {title}: imported={imported} scanned={scanned} deleted={deleted}")
         return {"imported": imported, "scanned": scanned, "deleted": deleted}
     except Exception as exc:
-        if reconcile_id:
+        if reconcile_id and not is_reconcile_blocked_error(exc):
             await http.post(f"{API_BASE_URL}/api/collector/reconcile/finish", json={"reconcile_id": reconcile_id, "scanned": scanned, "status": "error", "error": str(exc)[:500]}, headers=auth())
         if run_id:
             await http.post(f"{API_BASE_URL}/api/collector/run/finish", json={"run_id": run_id, "status": "error", "imported": imported, "error": str(exc)[:500]}, headers=auth())
